@@ -15,3 +15,11 @@ gcc -Wall -Wextra -std=c11 src/main.c src/lexer.c src/parser.c -o c_compiler
 
 ## Tech Stack
 - C (C11), GCC / MinGW
+
+## Automated Test Results
+Reproduce with:
+```powershell
+powershell -ExecutionPolicy Bypass -File tests/run_tests.ps1
+```
+- **20/20 automated test cases passed** (16 valid C programs covering precedence, control flow, nested blocks, and comments + 4 lexical/syntax error-detection tests).
+- Compiles cleanly with **0 warnings** under `-Wall -Wextra -std=c11`.
