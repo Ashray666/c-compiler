@@ -1,324 +1,310 @@
+/* Step 2: tokens into a tree, by recursive descent. There's one function per rule of the
+   grammar, and an operator that binds tighter is handled by a function further down:
+
+   program    = function*
+   function   = "int" name "(" ("int" name ("," "int" name)*)? ")" (block | ";")
+   block      = "{" statement* "}"
+   statement  = block | "int" name ("=" expr)? ";" | name "=" expr ";" | call ";" | "return" expr ";"
+              | "if" "(" expr ")" statement ("else" statement)? | "while" "(" expr ")" statement
+   expr       = and ("||" and)*
+   and        = equality ("&&" equality)*
+   equality   = comparison (("==" | "!=") comparison)*
+   comparison = sum (("<" | "<=" | ">" | ">=") sum)*
+   sum        = product (("+" | "-") product)*
+   product    = unary (("*" | "/" | "%") unary)*
+   unary      = ("-" | "+" | "!") unary | primary
+   primary    = number | name | call | "(" expr ")"                                        */
 #include "parser.h"
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Every step here is recursive, so a limit keeps strange input from overflowing the stack. */
+#define MAX_DEPTH 200
+#define MAX_OPERATORS 2000
+
 typedef struct {
     const TokenList *tokens;
-    size_t pos;
-    int errors;
+    int pos;
+    int depth;
+    int operators; /* in the current statement */
+    int lost;      /* set by an error. No more are reported until the next statement */
+    int stopped;   /* set when the input is too big to go on with */
+    Diagnostics *diags;
 } Parser;
-
-static ASTNode *new_node(NodeKind kind, const char *text) {
-    ASTNode *n = (ASTNode *)calloc(1, sizeof(ASTNode));
-    if (!n) {
-        fprintf(stderr, "Fatal: out of memory in parser\n");
-        exit(1);
-    }
-    n->kind = kind;
-    if (text) {
-        snprintf(n->text, sizeof(n->text), "%s", text);
-    }
-    return n;
-}
-
-static void add_child(ASTNode *parent, ASTNode *child) {
-    if (!child) return;
-    ASTNode **next = (ASTNode **)realloc(
-        parent->children, (parent->child_count + 1) * sizeof(ASTNode *)
-    );
-    if (!next) {
-        fprintf(stderr, "Fatal: out of memory adding AST child\n");
-        exit(1);
-    }
-    parent->children = next;
-    parent->children[parent->child_count++] = child;
-}
-
-static Token peek(const Parser *p) {
-    return p->tokens->data[p->pos];
-}
-
-static Token advance(Parser *p) {
-    Token current = p->tokens->data[p->pos];
-    if (current.type != TOK_EOF) {
-        p->pos++;
-    }
-    return current;
-}
-
-static int check(const Parser *p, TokenType type) {
-    return peek(p).type == type;
-}
-
-static int match(Parser *p, TokenType type) {
-    if (check(p, type)) {
-        advance(p);
-        return 1;
-    }
-    return 0;
-}
-
-static int expect(Parser *p, TokenType type, const char *msg) {
-    if (match(p, type)) return 1;
-    Token t = peek(p);
-    fprintf(stderr, "[Syntax Error] Line %d, Col %d: %s (got '%s')\n",
-            t.line, t.col, msg, t.lexeme);
-    p->errors++;
-    return 0;
-}
-
-static void synchronize_stmt(Parser *p) {
-    while (!check(p, TOK_EOF)) {
-        if (check(p, TOK_SEMI)) {
-            advance(p);
-            return;
-        }
-        if (check(p, TOK_RBRACE)) {
-            return;
-        }
-        advance(p);
-    }
-}
 
 static ASTNode *parse_expr(Parser *p);
 static ASTNode *parse_statement(Parser *p);
 static ASTNode *parse_block(Parser *p);
 
-static ASTNode *parse_primary(Parser *p) {
-    Token t = peek(p);
-    if (match(p, TOK_NUMBER)) {
-        return new_node(NODE_NUMBER, t.lexeme);
+static Token *peek(const Parser *p) {
+    return &p->tokens->data[p->pos];
+}
+
+static int check(const Parser *p, TokenType type) {
+    return peek(p)->type == type;
+}
+
+static void advance(Parser *p) {
+    if (!check(p, TOK_EOF)) p->pos++;
+}
+
+static int match(Parser *p, TokenType type) {
+    if (!check(p, type)) return 0;
+    advance(p);
+    return 1;
+}
+
+static void error(Parser *p, const char *expected) {
+    Token *t = peek(p);
+    if (!p->lost && !p->stopped) report(p->diags, t->line, t->col, t->type == TOK_EOF ? "Expected %s, but the file ends here" : "Expected %s before '%s'", expected, t->lexeme);
+    p->lost = 1;
+}
+
+static int expect(Parser *p, TokenType type, const char *expected) {
+    if (match(p, type)) return 1;
+    error(p, expected);
+    return 0;
+}
+
+/* Give up on the whole file, by jumping to its end. */
+static void stop(Parser *p, const char *format, int limit) {
+    if (!p->stopped) report(p->diags, peek(p)->line, peek(p)->col, format, limit);
+    p->stopped = p->lost = 1;
+    p->pos = p->tokens->count - 1;
+}
+
+static int too_deep(Parser *p) {
+    if (p->depth < MAX_DEPTH) return 0;
+    stop(p, "This is nested more than %d levels deep", MAX_DEPTH);
+    return 1;
+}
+
+/* A node for the token just ahead. */
+static ASTNode *new_node(Parser *p, NodeKind kind) {
+    ASTNode *n = calloc(1, sizeof(ASTNode));
+    if (!n) {
+        fprintf(stderr, "Out of memory\n");
+        exit(1);
     }
-    if (match(p, TOK_IDENT)) {
-        return new_node(NODE_IDENT, t.lexeme);
+    n->kind = kind;
+    n->token = *peek(p);
+    n->index = p->pos;
+    return n;
+}
+
+static void add_child(ASTNode *parent, ASTNode *child) {
+    if (!child) return;
+    parent->children = grow(parent->children, &parent->child_capacity, parent->child_count, sizeof(ASTNode *));
+    parent->children[parent->child_count++] = child;
+}
+
+/* ---------- Expressions ---------- */
+
+static ASTNode *parse_call(Parser *p) {
+    ASTNode *call = new_node(p, NODE_CALL);
+    advance(p);
+    expect(p, TOK_LPAREN, "'('");
+    if (!check(p, TOK_RPAREN)) {
+        do add_child(call, parse_expr(p)); while (match(p, TOK_COMMA));
+    }
+    expect(p, TOK_RPAREN, "')'");
+    return call;
+}
+
+static ASTNode *parse_primary(Parser *p) {
+    ASTNode *node = NULL;
+    if (check(p, TOK_IDENT) && p->tokens->data[p->pos + 1].type == TOK_LPAREN) {
+        return parse_call(p);
+    }
+    if (check(p, TOK_NUMBER) || check(p, TOK_IDENT)) {
+        node = new_node(p, check(p, TOK_NUMBER) ? NODE_NUMBER : NODE_IDENT);
+        advance(p);
+        return node;
     }
     if (match(p, TOK_LPAREN)) {
-        ASTNode *inner = parse_expr(p);
-        expect(p, TOK_RPAREN, "Expected ')' after expression");
-        return inner;
+        node = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        return node;
     }
-    fprintf(stderr, "[Syntax Error] Line %d, Col %d: Expected expression (got '%s')\n",
-            t.line, t.col, t.lexeme);
-    p->errors++;
+    error(p, "a value");
     return NULL;
 }
 
 static ASTNode *parse_unary(Parser *p) {
-    if (check(p, TOK_MINUS) || check(p, TOK_PLUS)) {
-        Token op = advance(p);
-        ASTNode *node = new_node(NODE_UNARY, op.lexeme);
+    if (too_deep(p)) return NULL;
+    p->depth++;
+    ASTNode *node;
+    if (check(p, TOK_MINUS) || check(p, TOK_PLUS) || check(p, TOK_NOT)) {
+        node = new_node(p, NODE_UNARY);
+        advance(p);
         node->left = parse_unary(p);
-        return node;
+    } else {
+        node = parse_primary(p);
     }
-    return parse_primary(p);
+    p->depth--;
+    return node;
 }
 
-static ASTNode *parse_multiplicative(Parser *p) {
-    ASTNode *left = parse_unary(p);
-    while (check(p, TOK_STAR) || check(p, TOK_SLASH)) {
-        Token op = advance(p);
-        ASTNode *bin = new_node(NODE_BINARY, op.lexeme);
-        bin->left = left;
-        bin->right = parse_unary(p);
-        left = bin;
-    }
-    return left;
+/* The operators from loosest to tightest. All of them group from left to right. */
+static const TokenType LEVELS[][5] = {
+    {TOK_OR}, {TOK_AND}, {TOK_EQ, TOK_NEQ}, {TOK_LT, TOK_LTE, TOK_GT, TOK_GTE}, {TOK_PLUS, TOK_MINUS}, {TOK_STAR, TOK_SLASH, TOK_PERCENT},
+};
+#define LEVEL_COUNT (int)(sizeof(LEVELS) / sizeof(LEVELS[0]))
+
+static int at_operator(const Parser *p, int level) {
+    for (int i = 0; LEVELS[level][i]; i++) if (check(p, LEVELS[level][i])) return 1;
+    return 0;
 }
 
-static ASTNode *parse_additive(Parser *p) {
-    ASTNode *left = parse_multiplicative(p);
-    while (check(p, TOK_PLUS) || check(p, TOK_MINUS)) {
-        Token op = advance(p);
-        ASTNode *bin = new_node(NODE_BINARY, op.lexeme);
-        bin->left = left;
-        bin->right = parse_multiplicative(p);
-        left = bin;
-    }
-    return left;
-}
-
-static ASTNode *parse_comparison(Parser *p) {
-    ASTNode *left = parse_additive(p);
-    while (check(p, TOK_LT) || check(p, TOK_LTE) || check(p, TOK_GT) || check(p, TOK_GTE)) {
-        Token op = advance(p);
-        ASTNode *bin = new_node(NODE_BINARY, op.lexeme);
-        bin->left = left;
-        bin->right = parse_additive(p);
-        left = bin;
+static ASTNode *parse_binary(Parser *p, int level) {
+    if (level == LEVEL_COUNT) return parse_unary(p);
+    ASTNode *left = parse_binary(p, level + 1);
+    while (at_operator(p, level)) {
+        ASTNode *node = new_node(p, NODE_BINARY);
+        if (++p->operators > MAX_OPERATORS) stop(p, "This has more than %d operators. Split it up", MAX_OPERATORS);
+        advance(p);
+        node->left = left;
+        node->right = parse_binary(p, level + 1);
+        left = node;
     }
     return left;
 }
 
 static ASTNode *parse_expr(Parser *p) {
-    ASTNode *left = parse_comparison(p);
-    while (check(p, TOK_EQ) || check(p, TOK_NEQ)) {
-        Token op = advance(p);
-        ASTNode *bin = new_node(NODE_BINARY, op.lexeme);
-        bin->left = left;
-        bin->right = parse_comparison(p);
-        left = bin;
+    return parse_binary(p, 0);
+}
+
+/* ---------- Statements ---------- */
+
+/* After an error: skip to where the next statement probably starts. */
+static void recover(Parser *p, int started_at) {
+    p->lost = 0;
+    if (p->pos == started_at && !check(p, TOK_RBRACE)) advance(p);
+    while (!check(p, TOK_EOF) && !check(p, TOK_RBRACE) && !check(p, TOK_LBRACE)) {
+        if (match(p, TOK_SEMI)) return;
+        if (check(p, TOK_INT) || check(p, TOK_RETURN) || check(p, TOK_IF) || check(p, TOK_WHILE)) return;
+        advance(p);
     }
-    return left;
+}
+
+static ASTNode *parse_body(Parser *p) {
+    if (check(p, TOK_INT)) {
+        if (!p->lost) report(p->diags, peek(p)->line, peek(p)->col, "A declaration can't stand alone here. Put it in { }");
+        p->lost = 1;
+        return NULL;
+    }
+    return parse_statement(p);
 }
 
 static ASTNode *parse_statement(Parser *p) {
+    if (too_deep(p)) return NULL;
+    p->depth++;
+    p->operators = 0;
+    ASTNode *node = NULL;
+
     if (check(p, TOK_LBRACE)) {
-        return parse_block(p);
+        node = parse_block(p);
+    } else if (match(p, TOK_INT)) {
+        node = new_node(p, NODE_VAR_DECL);
+        if (expect(p, TOK_IDENT, "a variable name") && match(p, TOK_ASSIGN)) node->left = parse_expr(p);
+        expect(p, TOK_SEMI, "';'");
+    } else if (check(p, TOK_RETURN)) {
+        node = new_node(p, NODE_RETURN);
+        advance(p);
+        node->left = parse_expr(p);
+        expect(p, TOK_SEMI, "';'");
+    } else if (check(p, TOK_IF)) {
+        node = new_node(p, NODE_IF);
+        advance(p);
+        expect(p, TOK_LPAREN, "'('");
+        node->left = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        if (!p->lost) node->right = parse_body(p);
+        if (!p->lost && match(p, TOK_ELSE)) node->extra = parse_body(p);
+    } else if (check(p, TOK_WHILE)) {
+        node = new_node(p, NODE_WHILE);
+        advance(p);
+        expect(p, TOK_LPAREN, "'('");
+        node->left = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        if (!p->lost) node->right = parse_body(p);
+    } else if (check(p, TOK_IDENT) && p->tokens->data[p->pos + 1].type == TOK_LPAREN) {
+        node = new_node(p, NODE_CALL_STMT);
+        node->left = parse_call(p);
+        expect(p, TOK_SEMI, "';'");
+    } else if (check(p, TOK_IDENT)) {
+        node = new_node(p, NODE_ASSIGN);
+        advance(p);
+        if (expect(p, TOK_ASSIGN, "'='")) node->left = parse_expr(p);
+        expect(p, TOK_SEMI, "';'");
+    } else {
+        error(p, "a statement");
     }
-
-    if (match(p, TOK_INT)) {
-        Token name = peek(p);
-        if (!expect(p, TOK_IDENT, "Expected variable name after 'int'")) {
-            synchronize_stmt(p);
-            return NULL;
-        }
-        ASTNode *decl = new_node(NODE_VAR_DECL, name.lexeme);
-        if (match(p, TOK_ASSIGN)) {
-            decl->left = parse_expr(p);
-        }
-        if (!expect(p, TOK_SEMI, "Expected ';' after variable declaration")) {
-            synchronize_stmt(p);
-        }
-        return decl;
-    }
-
-    if (match(p, TOK_RETURN)) {
-        ASTNode *ret = new_node(NODE_RETURN, "return");
-        ret->left = parse_expr(p);
-        if (!expect(p, TOK_SEMI, "Expected ';' after return statement")) {
-            synchronize_stmt(p);
-        }
-        return ret;
-    }
-
-    if (match(p, TOK_IF)) {
-        ASTNode *if_node = new_node(NODE_IF, "if");
-        expect(p, TOK_LPAREN, "Expected '(' after 'if'");
-        if_node->left = parse_expr(p);
-        expect(p, TOK_RPAREN, "Expected ')' after if condition");
-        if_node->right = parse_statement(p);
-        if (match(p, TOK_ELSE)) {
-            if_node->extra = parse_statement(p);
-        }
-        return if_node;
-    }
-
-    if (match(p, TOK_WHILE)) {
-        ASTNode *w_node = new_node(NODE_WHILE, "while");
-        expect(p, TOK_LPAREN, "Expected '(' after 'while'");
-        w_node->left = parse_expr(p);
-        expect(p, TOK_RPAREN, "Expected ')' after while condition");
-        w_node->right = parse_statement(p);
-        return w_node;
-    }
-
-    if (check(p, TOK_IDENT)) {
-        Token name = advance(p);
-        ASTNode *assign = new_node(NODE_ASSIGN, name.lexeme);
-        if (!expect(p, TOK_ASSIGN, "Expected '=' in assignment")) {
-            synchronize_stmt(p);
-            free_ast(assign);
-            return NULL;
-        }
-        assign->left = parse_expr(p);
-        if (!expect(p, TOK_SEMI, "Expected ';' after assignment")) {
-            synchronize_stmt(p);
-        }
-        return assign;
-    }
-
-    Token bad = peek(p);
-    fprintf(stderr, "[Syntax Error] Line %d, Col %d: Unexpected token '%s'\n",
-            bad.line, bad.col, bad.lexeme);
-    p->errors++;
-    advance(p);
-    synchronize_stmt(p);
-    return NULL;
+    p->depth--;
+    return node;
 }
 
 static ASTNode *parse_block(Parser *p) {
-    if (!expect(p, TOK_LBRACE, "Expected '{' to start block")) {
-        return NULL;
-    }
-    ASTNode *block = new_node(NODE_BLOCK, "{}");
+    ASTNode *block = new_node(p, NODE_BLOCK);
+    if (!expect(p, TOK_LBRACE, "'{'")) return block;
     while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
-        ASTNode *stmt = parse_statement(p);
-        add_child(block, stmt);
+        int started_at = p->pos;
+        add_child(block, parse_statement(p));
+        if (p->lost) recover(p, started_at);
     }
-    expect(p, TOK_RBRACE, "Expected '}' to close block");
+    expect(p, TOK_RBRACE, "'}'");
     return block;
 }
 
 static ASTNode *parse_function(Parser *p) {
-    if (!expect(p, TOK_INT, "Expected return type 'int' for function")) {
-        return NULL;
-    }
-    Token name = peek(p);
-    if (!expect(p, TOK_IDENT, "Expected function name")) {
-        return NULL;
-    }
-    ASTNode *fn = new_node(NODE_FUNCTION, name.lexeme);
-    expect(p, TOK_LPAREN, "Expected '(' after function name");
-
+    if (!expect(p, TOK_INT, "a function that starts with 'int'")) return NULL;
+    ASTNode *fn = new_node(p, NODE_FUNCTION);
+    if (!expect(p, TOK_IDENT, "a function name")) return fn;
+    expect(p, TOK_LPAREN, "'('");
     if (!check(p, TOK_RPAREN)) {
         do {
-            if (!expect(p, TOK_INT, "Expected 'int' for parameter type")) break;
-            Token param_tok = peek(p);
-            if (!expect(p, TOK_IDENT, "Expected parameter name")) break;
-            add_child(fn, new_node(NODE_PARAM, param_tok.lexeme));
-        } while (match(p, TOK_COMMA));
+            expect(p, TOK_INT, "'int'");
+            add_child(fn, new_node(p, NODE_PARAM));
+            expect(p, TOK_IDENT, "a parameter name");
+        } while (!p->lost && match(p, TOK_COMMA));
     }
-
-    expect(p, TOK_RPAREN, "Expected ')' after parameter list");
-    fn->left = parse_block(p);
+    expect(p, TOK_RPAREN, "')'");
+    if (!p->lost && !match(p, TOK_SEMI)) fn->left = parse_block(p);
     return fn;
 }
 
-ASTNode *parse_program(const TokenList *tokens, int *error_count) {
-    Parser p = {tokens, 0, 0};
-    ASTNode *program = new_node(NODE_PROGRAM, "program");
+ASTNode *parse_program(const TokenList *tokens, Diagnostics *diags) {
+    Parser p = {tokens, 0, 0, 0, 0, 0, diags};
+    ASTNode *program = new_node(&p, NODE_PROGRAM);
 
     while (!check(&p, TOK_EOF)) {
-        size_t before = p.pos;
-        ASTNode *fn = parse_function(&p);
-        add_child(program, fn);
-        if (p.pos == before) {
-            advance(&p);
+        int started_at = p.pos;
+        add_child(program, parse_function(&p));
+        if (!p.lost) continue;
+        /* Skip the rest of this function, with its whole body */
+        p.lost = 0;
+        if (p.pos == started_at) advance(&p);
+        for (int open = 0; !check(&p, TOK_EOF) && !(open == 0 && check(&p, TOK_INT)); advance(&p)) {
+            if (check(&p, TOK_LBRACE)) open++;
+            if (check(&p, TOK_RBRACE) && open > 0) open--;
         }
     }
-
-    *error_count = p.errors;
     return program;
 }
 
-static const char *node_kind_name(NodeKind kind) {
-    switch (kind) {
-        case NODE_PROGRAM: return "Program";
-        case NODE_FUNCTION: return "Function";
-        case NODE_PARAM: return "Param";
-        case NODE_BLOCK: return "Block";
-        case NODE_VAR_DECL: return "VarDecl";
-        case NODE_ASSIGN: return "Assign";
-        case NODE_RETURN: return "Return";
-        case NODE_IF: return "If";
-        case NODE_WHILE: return "While";
-        case NODE_BINARY: return "BinaryOp";
-        case NODE_UNARY: return "UnaryOp";
-        case NODE_NUMBER: return "Number";
-        case NODE_IDENT: return "Ident";
-        default: return "Node";
-    }
+/* ---------- Printing and freeing ---------- */
+
+const char *node_kind_name(NodeKind kind) {
+    static const char *NAMES[] = {"Program", "Function", "Param", "Block", "VarDecl", "Assign", "Return", "If", "While", "CallStmt", "BinaryOp", "UnaryOp", "Call", "Number", "Ident"};
+    return NAMES[kind];
 }
 
 void print_ast(const ASTNode *node, int indent) {
     if (!node) return;
-    for (int i = 0; i < indent; i++) {
-        printf("  ");
-    }
-    printf("%s(%s)\n", node_kind_name(node->kind), node->text);
-    for (size_t i = 0; i < node->child_count; i++) {
-        print_ast(node->children[i], indent + 1);
-    }
+    printf("%*s%s", indent * 2, "", node_kind_name(node->kind));
+    if (node->kind != NODE_PROGRAM && node->kind != NODE_BLOCK && node->kind != NODE_RETURN && node->kind != NODE_IF && node->kind != NODE_WHILE && node->kind != NODE_CALL_STMT) printf(" %s", node->token.lexeme);
+    printf("\n");
+    for (int i = 0; i < node->child_count; i++) print_ast(node->children[i], indent + 1);
     print_ast(node->left, indent + 1);
     print_ast(node->right, indent + 1);
     print_ast(node->extra, indent + 1);
@@ -326,9 +312,7 @@ void print_ast(const ASTNode *node, int indent) {
 
 void free_ast(ASTNode *node) {
     if (!node) return;
-    for (size_t i = 0; i < node->child_count; i++) {
-        free_ast(node->children[i]);
-    }
+    for (int i = 0; i < node->child_count; i++) free_ast(node->children[i]);
     free(node->children);
     free_ast(node->left);
     free_ast(node->right);

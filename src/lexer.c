@@ -1,209 +1,148 @@
+/* Step 1: text into tokens. `x = 10;` becomes  IDENT x, ASSIGN, NUMBER 10, SEMI. */
 #include "lexer.h"
 #include <ctype.h>
-#include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void push_token(TokenList *list, Token tok) {
-    if (list->count >= list->capacity) {
-        size_t new_cap = list->capacity == 0 ? 64 : list->capacity * 2;
-        Token *resized = (Token *)realloc(list->data, new_cap * sizeof(Token));
-        if (!resized) {
-            fprintf(stderr, "Fatal: out of memory in lexer\n");
-            exit(1);
+/* Longest first, so that "<=" isn't read as "<" and "=". */
+static const struct { const char *text; TokenType type; const char *name; } SYMBOLS[] = {
+    {"==", TOK_EQ, "EQ"},         {"!=", TOK_NEQ, "NEQ"},     {"<=", TOK_LTE, "LTE"},
+    {">=", TOK_GTE, "GTE"},       {"&&", TOK_AND, "AND"},     {"||", TOK_OR, "OR"},
+    {"+", TOK_PLUS, "PLUS"},      {"-", TOK_MINUS, "MINUS"},  {"*", TOK_STAR, "STAR"},
+    {"/", TOK_SLASH, "SLASH"},    {"%", TOK_PERCENT, "PERCENT"}, {"!", TOK_NOT, "NOT"},
+    {"=", TOK_ASSIGN, "ASSIGN"},  {"<", TOK_LT, "LT"},        {">", TOK_GT, "GT"},
+    {"(", TOK_LPAREN, "LPAREN"},  {")", TOK_RPAREN, "RPAREN"},
+    {"{", TOK_LBRACE, "LBRACE"},  {"}", TOK_RBRACE, "RBRACE"},
+    {";", TOK_SEMI, "SEMI"},      {",", TOK_COMMA, "COMMA"},
+};
+static const struct { const char *text; TokenType type; const char *name; } KEYWORDS[] = {
+    {"int", TOK_INT, "KW_INT"},   {"return", TOK_RETURN, "KW_RETURN"}, {"if", TOK_IF, "KW_IF"},
+    {"else", TOK_ELSE, "KW_ELSE"}, {"while", TOK_WHILE, "KW_WHILE"},
+};
+#define LENGTH(array) (int)(sizeof(array) / sizeof((array)[0]))
+
+const char *token_type_name(TokenType type) {
+    for (int i = 0; i < LENGTH(SYMBOLS); i++) if (SYMBOLS[i].type == type) return SYMBOLS[i].name;
+    for (int i = 0; i < LENGTH(KEYWORDS); i++) if (KEYWORDS[i].type == type) return KEYWORDS[i].name;
+    return type == TOK_IDENT ? "IDENT" : type == TOK_NUMBER ? "NUMBER" : "EOF";
+}
+
+static int is_name_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Decimal, octal (starts with 0) or hexadecimal (starts with 0x). */
+static void read_number(Token *tok, const char *text, Diagnostics *diags) {
+    int base = text[0] != '0' ? 10 : text[1] == 'x' || text[1] == 'X' ? 16 : 8;
+    int start = base == 16 ? 2 : 0;
+    long long value = 0;
+    for (int i = start; i < tok->length; i++) {
+        char c = (char)tolower((unsigned char)text[i]);
+        int digit = isdigit((unsigned char)c) ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : 99;
+        if (digit >= base) {
+            report(diags, tok->line, tok->col, "'%s' isn't a number%s", tok->lexeme, base == 8 ? ", because a number that starts with 0 is octal" : "");
+            return;
         }
-        list->data = resized;
-        list->capacity = new_cap;
+        if (value <= INT_MAX) value = value * base + digit;
     }
+    if (tok->length == start) report(diags, tok->line, tok->col, "'%s' isn't a number", tok->lexeme);
+    if (value > INT_MAX) report(diags, tok->line, tok->col, "%s is too big for an int. The largest is %d", tok->lexeme, INT_MAX);
+    else tok->value = (int)value;
+}
+
+static void push_token(TokenList *list, Token tok) {
+    list->data = grow(list->data, &list->capacity, list->count, sizeof(Token));
     list->data[list->count++] = tok;
 }
 
-static TokenType keyword_or_ident(const char *s) {
-    if (strcmp(s, "int") == 0) return TOK_INT;
-    if (strcmp(s, "return") == 0) return TOK_RETURN;
-    if (strcmp(s, "if") == 0) return TOK_IF;
-    if (strcmp(s, "else") == 0) return TOK_ELSE;
-    if (strcmp(s, "while") == 0) return TOK_WHILE;
-    return TOK_IDENT;
-}
+void tokenize(const char *src, TokenList *out, Diagnostics *diags) {
+    int i = 0, line = 1, line_start = 0;
 
-const char *token_type_name(TokenType type) {
-    switch (type) {
-        case TOK_EOF: return "EOF";
-        case TOK_INT: return "KW_INT";
-        case TOK_RETURN: return "KW_RETURN";
-        case TOK_IF: return "KW_IF";
-        case TOK_ELSE: return "KW_ELSE";
-        case TOK_WHILE: return "KW_WHILE";
-        case TOK_IDENT: return "IDENT";
-        case TOK_NUMBER: return "NUMBER";
-        case TOK_PLUS: return "PLUS";
-        case TOK_MINUS: return "MINUS";
-        case TOK_STAR: return "STAR";
-        case TOK_SLASH: return "SLASH";
-        case TOK_ASSIGN: return "ASSIGN";
-        case TOK_EQ: return "EQ";
-        case TOK_NEQ: return "NEQ";
-        case TOK_LT: return "LT";
-        case TOK_LTE: return "LTE";
-        case TOK_GT: return "GT";
-        case TOK_GTE: return "GTE";
-        case TOK_LPAREN: return "LPAREN";
-        case TOK_RPAREN: return "RPAREN";
-        case TOK_LBRACE: return "LBRACE";
-        case TOK_RBRACE: return "RBRACE";
-        case TOK_SEMI: return "SEMI";
-        case TOK_COMMA: return "COMMA";
-        default: return "UNKNOWN";
-    }
-}
-
-int tokenize(const char *src, TokenList *out, int *error_count) {
-    out->data = NULL;
-    out->count = 0;
-    out->capacity = 0;
-    *error_count = 0;
-
-    int line = 1;
-    int col = 1;
-    size_t i = 0;
-
-    while (src[i] != '\0') {
-        char c = src[i];
-
-        if (c == ' ' || c == '\t' || c == '\r') {
-            i++;
-            col++;
-            continue;
-        }
-        if (c == '\n') {
+    for (;;) {
+        /* Skip spaces and comments */
+        if (src[i] == '\n') {
             i++;
             line++;
-            col = 1;
+            line_start = i;
+            continue;
+        }
+        if (isspace((unsigned char)src[i])) {
+            i++;
+            continue;
+        }
+        if (src[i] == '/' && src[i + 1] == '/') {
+            while (src[i] != '\0' && src[i] != '\n') i++;
             continue;
         }
 
-        if (c == '/' && src[i + 1] == '/') {
-            while (src[i] != '\0' && src[i] != '\n') {
-                i++;
-                col++;
-            }
-            continue;
-        }
+        Token tok = {TOK_EOF, "end of file", 0, line, i - line_start + 1, i, 0};
 
-        if (c == '/' && src[i + 1] == '*') {
+        if (src[i] == '/' && src[i + 1] == '*') {
             i += 2;
-            col += 2;
             while (src[i] != '\0' && !(src[i] == '*' && src[i + 1] == '/')) {
                 if (src[i] == '\n') {
                     line++;
-                    col = 1;
-                } else {
-                    col++;
+                    line_start = i + 1;
                 }
                 i++;
             }
-            if (src[i] == '\0') {
-                fprintf(stderr, "[Lexer Error] Line %d: Unterminated block comment\n", line);
-                (*error_count)++;
-                break;
+            if (src[i] != '\0') {
+                i += 2;
+                continue;
             }
+            report(diags, tok.line, tok.col, "This comment is never closed with */");
+            tok.line = line;
+            tok.col = i - line_start + 1;
+            tok.offset = i;
+        }
+
+        if (src[i] == '\0') {
+            push_token(out, tok);
+            return;
+        }
+
+        if (is_name_char(src[i])) {
+            while (is_name_char(src[i + tok.length])) tok.length++;
+            int kept = tok.length < 63 ? tok.length : 63;
+            memcpy(tok.lexeme, src + i, (size_t)kept);
+            tok.lexeme[kept] = '\0';
+            if (isdigit((unsigned char)src[i])) {
+                tok.type = TOK_NUMBER;
+                read_number(&tok, src + i, diags);
+            } else {
+                tok.type = TOK_IDENT;
+                for (int k = 0; k < LENGTH(KEYWORDS); k++) if (strcmp(tok.lexeme, KEYWORDS[k].text) == 0) tok.type = KEYWORDS[k].type;
+                if (tok.length > 63) report(diags, tok.line, tok.col, "This name is longer than 63 characters");
+            }
+        } else if ((src[i] == '-' || src[i] == '+') && src[i + 1] == src[i]) {
+            /* C reads these as one operator, so taking them for two minuses would change the meaning */
+            report(diags, tok.line, tok.col, "%c%c isn't supported. Write x = x %c 1 instead", src[i], src[i], src[i]);
             i += 2;
-            col += 2;
             continue;
-        }
-
-        if (isalpha((unsigned char)c) || c == '_') {
-            Token tok = {TOK_IDENT, {0}, line, col};
-            size_t len = 0;
-            while (isalnum((unsigned char)src[i]) || src[i] == '_') {
-                if (len < sizeof(tok.lexeme) - 1) {
-                    tok.lexeme[len++] = src[i];
+        } else {
+            for (int k = 0; k < LENGTH(SYMBOLS) && tok.length == 0; k++) {
+                if (strncmp(src + i, SYMBOLS[k].text, strlen(SYMBOLS[k].text)) == 0) {
+                    tok.type = SYMBOLS[k].type;
+                    tok.length = (int)strlen(SYMBOLS[k].text);
+                    strcpy(tok.lexeme, SYMBOLS[k].text);
                 }
-                i++;
-                col++;
             }
-            tok.lexeme[len] = '\0';
-            tok.type = keyword_or_ident(tok.lexeme);
-            push_token(out, tok);
-            continue;
-        }
-
-        if (isdigit((unsigned char)c)) {
-            Token tok = {TOK_NUMBER, {0}, line, col};
-            size_t len = 0;
-            while (isdigit((unsigned char)src[i])) {
-                if (len < sizeof(tok.lexeme) - 1) {
-                    tok.lexeme[len++] = src[i];
-                }
+            if (tok.length == 0) {
+                if (isprint((unsigned char)src[i])) report(diags, tok.line, tok.col, "'%c' doesn't belong here", src[i]);
+                else report(diags, tok.line, tok.col, "Character number %d doesn't belong here", (unsigned char)src[i]);
                 i++;
-                col++;
+                while (((unsigned char)src[i] & 0xC0) == 0x80) i++; /* the rest of a UTF-8 character */
+                continue;
             }
-            tok.lexeme[len] = '\0';
-            push_token(out, tok);
-            continue;
         }
-
-        if (c == '=' && src[i + 1] == '=') {
-            Token tok = {TOK_EQ, "==", line, col};
-            push_token(out, tok);
-            i += 2; col += 2;
-            continue;
-        }
-        if (c == '!' && src[i + 1] == '=') {
-            Token tok = {TOK_NEQ, "!=", line, col};
-            push_token(out, tok);
-            i += 2; col += 2;
-            continue;
-        }
-        if (c == '<' && src[i + 1] == '=') {
-            Token tok = {TOK_LTE, "<=", line, col};
-            push_token(out, tok);
-            i += 2; col += 2;
-            continue;
-        }
-        if (c == '>' && src[i + 1] == '=') {
-            Token tok = {TOK_GTE, ">=", line, col};
-            push_token(out, tok);
-            i += 2; col += 2;
-            continue;
-        }
-
-        Token tok = {TOK_UNKNOWN, {c, '\0'}, line, col};
-        switch (c) {
-            case '+': tok.type = TOK_PLUS; break;
-            case '-': tok.type = TOK_MINUS; break;
-            case '*': tok.type = TOK_STAR; break;
-            case '/': tok.type = TOK_SLASH; break;
-            case '=': tok.type = TOK_ASSIGN; break;
-            case '<': tok.type = TOK_LT; break;
-            case '>': tok.type = TOK_GT; break;
-            case '(': tok.type = TOK_LPAREN; break;
-            case ')': tok.type = TOK_RPAREN; break;
-            case '{': tok.type = TOK_LBRACE; break;
-            case '}': tok.type = TOK_RBRACE; break;
-            case ';': tok.type = TOK_SEMI; break;
-            case ',': tok.type = TOK_COMMA; break;
-            default:
-                fprintf(stderr, "[Lexer Error] Line %d, Col %d: Unexpected character '%c'\n", line, col, c);
-                (*error_count)++;
-                break;
-        }
-        if (tok.type != TOK_UNKNOWN) {
-            push_token(out, tok);
-        }
-        i++;
-        col++;
+        push_token(out, tok);
+        i += tok.length;
     }
-
-    Token eof_tok = {TOK_EOF, "EOF", line, col};
-    push_token(out, eof_tok);
-    return *error_count == 0 ? 0 : 1;
 }
 
 void free_token_list(TokenList *list) {
     free(list->data);
     list->data = NULL;
-    list->count = 0;
-    list->capacity = 0;
+    list->count = list->capacity = 0;
 }
