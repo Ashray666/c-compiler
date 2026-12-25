@@ -8,6 +8,9 @@
 <meta property="og:title" content="C compiler">
 <meta property="og:description" content="Write C. See if it hangs together. A compiler written from scratch, running in the page.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://c-compiler-taupe-two.vercel.app/">
+<meta property="og:image" content="https://c-compiler-taupe-two.vercel.app/assets/social.jpg">
+<link rel="canonical" href="https://c-compiler-taupe-two.vercel.app/">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#aab6bd">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23dfe3e4'/%3E%3Cpath d='M16 0v7M5 13q11-6 22-1M5 13v5M27 12v3' stroke='%2314191c' stroke-width='1.6' fill='none'/%3E%3Ccircle cx='16' cy='8' r='4' fill='%2314191c'/%3E%3Ccircle cx='6' cy='23' r='5' fill='%23b3150d'/%3E%3Ccircle cx='26' cy='19' r='4.6' fill='%2312408f'/%3E%3C/svg%3E">
@@ -85,7 +88,13 @@ footer{padding:14px var(--edge) 24px;color:var(--soft)}
 <main>
 <section class="view" id="open">
   <h1 class="side">Write C. See if it hangs together.</h1>
-  <div class="pad"><div class="clip" aria-hidden="true"><div class="on" id="on"></div><div class="rows" id="rows"></div></div><pre id="paint" aria-hidden="true"></pre><textarea id="code" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="C program" aria-describedby="says"></textarea></div>
+  <div class="pad"><div class="clip" aria-hidden="true"><div class="on" id="on"></div><div class="rows" id="rows">1
+2
+3</div></div><pre id="paint" aria-hidden="true">int main() {
+    return (2 + 3) * 4;
+}</pre><textarea id="code" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="C program" aria-describedby="says" rows="3">int main() {
+    return (2 + 3) * 4;
+}</textarea></div>
   <div class="says" id="says" role="status"></div>
   <div class="tries" id="tries"><button class="act" type="button" data-try="sum">A loop</button><button class="act" type="button" data-try="factorial">Recursion</button><button class="act" type="button" data-try="primes">Primes</button><button class="act" type="button" data-try="mistake">A mistake</button></div>
 </section>
