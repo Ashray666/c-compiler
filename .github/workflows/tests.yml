@@ -1,0 +1,45 @@
+name: tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: gcc --version
+      - name: Every program in tests/
+        run: python tests/run_tests.py
+      - name: Random programs, compared with gcc
+        run: python tests/fuzz.py ${{ matrix.os == 'ubuntu-latest' && 3000 || 500 }}
+      - name: Damaged programs, with memory checks
+        if: matrix.os == 'ubuntu-latest'
+        run: python tests/fuzz.py 2000 --broken
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: pip install ziglang==0.17.1
+      - name: The page has the compiler that's in src/
+        run: ./scripts/build_web.sh && git diff --exit-code --stat site/compiler.wasm
+      - run: node --test tests/site.test.mjs
