@@ -18,7 +18,8 @@ const SYMBOL = { "*": "×", "/": "÷", "-": "−" };
 
 export function createWorld(canvas) {
   const gl = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
-  gl.shadowMap.enabled = true; gl.shadowMap.type = THREE.PCFShadowMap; gl.toneMapping = THREE.NeutralToneMapping; gl.toneMappingExposure = 0.8;
+  gl.shadowMap.enabled = true; gl.shadowMap.type = THREE.PCFShadowMap; gl.shadowMap.autoUpdate = false; // drawn for every second frame, see render()
+  gl.toneMapping = THREE.NeutralToneMapping; gl.toneMappingExposure = 0.8;
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(28, 1, 0.1, 60);
 
   /* ---------- The room: one bent sheet of plaster, so wall and floor have no seam ---------- */
@@ -203,11 +204,11 @@ export function createWorld(canvas) {
     ];
   };
 
-  let W = 1, H = 1, seen = 1, marked = -1; const pointer = { x: 0, y: 0, tx: 0, ty: 0 }, wind = { v: 0, x: 0 }; let ratio = 1;
+  let W = 1, H = 1, seen = 1, marked = -1, drawn = 0; const pointer = { x: 0, y: 0, tx: 0, ty: 0 }, wind = { v: 0, x: 0 }; let ratio = 1;
   /** `visible` is the height without the parts that a phone's browser covers */
   function resize(w, h, quality = 1, visible = h, fine = true) {
     W = w; H = h; seen = visible; narrow = w / h < 0.86; ratio = Math.min(window.devicePixelRatio || 1, 2) * quality; gl.setPixelRatio(ratio); gl.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); stand(); lay();
-    Object.assign(sun.shadow.camera, narrow ? { left: -4.5, right: 4.5 } : { left: -10, right: 7 }); sun.shadow.camera.updateProjectionMatrix(); const size = narrow || !fine ? 2048 : 4096; if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; }
+    Object.assign(sun.shadow.camera, narrow ? { left: -4.5, right: 4.5 } : { left: -10, right: 7 }); sun.shadow.camera.updateProjectionMatrix(); const size = fine && !narrow ? 2560 : 1536; if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; drawn = 0; }
   }
 
   /** Hangs one node from a hook, and everything that hangs from it. `show` lets the wires grow. */
@@ -277,7 +278,7 @@ export function createWorld(canvas) {
     return { x: mix(a.x, b.x, u), y: mix(a.y, b.y, down), z: mix(a.z, b.z, u) + (falling || a.hung && b.hung ? 0 : Math.sin(u * Math.PI) * 0.5 * (0.4 + rand(p.i))), q: turn2.copy(a.q).slerp(b.q, falling > 0 ? clamp(t * 1.35) ** 1.5 : u).clone(), s: mix(a.s, b.s, u) };
   }
   return {
-    resize, update, setProgram, render: () => gl.render(scene, camera), get narrow() { return narrow; }, get broken() { return broken; },
+    resize, update, setProgram, render() { gl.shadowMap.needsUpdate = ++drawn % 2 === 0 || drawn < 3; gl.render(scene, camera); }, get narrow() { return narrow; }, get broken() { return broken; },
     point: (x, y) => { wind.v += (x - pointer.tx) * 0.9; pointer.tx = x; pointer.ty = y; },
     /** Which token is under the pointer, or -1 */
     pick: (() => { const ray = new THREE.Raycaster(), v = new THREE.Vector2(); return (x, y) => { ray.setFromCamera(v.set(x, y), camera); const hit = ray.intersectObjects(plates.map((p) => p.group), true)[0]; return hit ? plates.findIndex((p) => p.group === hit.object.parent) : -1; }; })(),

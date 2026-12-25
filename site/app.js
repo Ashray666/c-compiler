@@ -140,7 +140,7 @@ try {
   await document.fonts?.load('700 40px "Big Shoulders"').catch(() => {});
   const canvas = $("room"), test = document.createElement("canvas").getContext("webgl2"); if (!test) throw new Error("no WebGL"); test.getExtension("WEBGL_lose_context")?.loseContext();
   const { createWorld } = await import("./world.js"); world = createWorld(canvas);
-  let quality = 1, fine = true, last = 0, slow = 0, count = 0, m = 0;
+  let quality = 1, fine = true, last = 0, slow = 0.016, since = 0, count = 0, m = 0;
   const fit = () => { world.resize(innerWidth, Math.max(innerHeight, canvas.clientHeight), quality, parseFloat(getComputedStyle($("open")).minHeight) || innerHeight, fine); measure(); }; fit(); addEventListener("resize", fit); shown = null; choose(where(), true);
   const over = (x, y) => { for (const b of $("paint").querySelectorAll("[data-i]")) { const r = b.getBoundingClientRect(); if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return +b.dataset.i; } return document.activeElement === $("code") ? here() : -1; };
   addEventListener("pointermove", (e) => { const x = (e.clientX / innerWidth) * 2 - 1, y = 1 - (e.clientY / innerHeight) * 2; world.point(x, y); if (story < 0.3 && shown === now.result) light(e.target.closest?.(".pad") ? over(e.clientX, e.clientY) : world.pick(x, y)); }, { passive: true });
@@ -150,7 +150,7 @@ try {
     world.update(calm.matches ? (count < 40 ? 0.05 : 0.004) : dt, story, m); world.render(); document.body.classList.toggle("dark", story > 4.55); foot.style.opacity = clamp((1.3 - story) * 5);
     if (story > 3.5 && story < 4.5) [...$("list").children].forEach((li, i) => li.classList.toggle("now", i === Math.floor(m) && m < lesson.steps.length));
     // Slower computers get coarser shadows, then a smaller picture, instead of a stutter
-    if (++count > 150) slow = slow * 0.96 + dt * 0.04; if (count > 260 && slow > 0.027 && quality > 0.5) { if (fine) fine = false; else quality -= 0.14; count = 90; slow = 0.016; fit(); }
+    since += dt; count++; if (since > 1.2) slow = slow * 0.95 + dt * 0.05; if (since > 2 && slow > 0.024 && quality > 0.5) { if (fine) fine = false; else quality -= 0.14; since = 0.6; slow = 0.016; fit(); }
     requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
