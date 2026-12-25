@@ -205,9 +205,9 @@ export function createWorld(canvas) {
 
   let W = 1, H = 1, seen = 1, marked = -1; const pointer = { x: 0, y: 0, tx: 0, ty: 0 }, wind = { v: 0, x: 0 }; let ratio = 1;
   /** `visible` is the height without the parts that a phone's browser covers */
-  function resize(w, h, quality = 1, visible = h) {
+  function resize(w, h, quality = 1, visible = h, fine = true) {
     W = w; H = h; seen = visible; narrow = w / h < 0.86; ratio = Math.min(window.devicePixelRatio || 1, 2) * quality; gl.setPixelRatio(ratio); gl.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); stand(); lay();
-    Object.assign(sun.shadow.camera, narrow ? { left: -4.5, right: 4.5 } : { left: -10, right: 7 }); sun.shadow.camera.updateProjectionMatrix(); const size = narrow || quality < 0.8 ? 2048 : 4096; if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; }
+    Object.assign(sun.shadow.camera, narrow ? { left: -4.5, right: 4.5 } : { left: -10, right: 7 }); sun.shadow.camera.updateProjectionMatrix(); const size = narrow || !fine ? 2048 : 4096; if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); sun.shadow.map?.dispose(); sun.shadow.map = null; }
   }
 
   /** Hangs one node from a hook, and everything that hangs from it. `show` lets the wires grow. */
